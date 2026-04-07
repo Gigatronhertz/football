@@ -1,0 +1,18 @@
+{
+  "permissions": {
+    "allow": [
+      "WebSearch",
+      "WebFetch(domain:github.com)",
+      "Bash(curl:*)",
+      "Bash(python:*)",
+      "Bash(pip show:*)",
+      "Bash(pip install:*)",
+      "Bash(tasklist:*)",
+      "Bash(wmic process:*)",
+      "Bash(nvidia-smi:*)",
+      "Bash(cmd:*)",
+      "Bash(cd:*)",
+      "Bash(gh auth:*)"
+    ]
+  }
+}
