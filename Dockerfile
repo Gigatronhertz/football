@@ -8,7 +8,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg \
 
 # Python deps (ultralytics/torch/cv2 already in base image)
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+RUN pip install --no-cache-dir -r requirements.txt gdown
+
+# Download YOLO model from Google Drive
+RUN mkdir -p models && \
+    gdown 1CmFBBPHXOuqKuQL7XHePC1fud-LBRDvf -O models/best.pt
 
 COPY . .
 
