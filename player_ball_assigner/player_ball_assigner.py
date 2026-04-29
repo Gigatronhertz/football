@@ -2,7 +2,6 @@ import sys
 sys.path.append('../')
 
 from utils import get_center, measure_distance
-from trackers import Tracker
 
 class PlayerBallAssigner():
     def __init__(self):

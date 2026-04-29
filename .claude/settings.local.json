@@ -12,7 +12,17 @@
       "Bash(nvidia-smi:*)",
       "Bash(cmd:*)",
       "Bash(cd:*)",
-      "Bash(gh auth:*)"
+      "Bash(gh auth:*)",
+      "Bash(docker build:*)",
+      "Bash(docker tag:*)",
+      "Bash(docker push:*)",
+      "Bash(docker rmi:*)",
+      "Bash(docker pull:*)",
+      "Bash(docker run:*)",
+      "Bash(docker logout:*)",
+      "Bash(docker login:*)",
+      "Bash(taskkill *)",
+      "Bash(ffmpeg -i \"C:/Users/richmond/Documents/football-analysis/recording_1min.mp4\" -vf \"fps=1\" \"C:/Users/richmond/Documents/football-analysis/frames/frame_%03d.jpg\" -y)"
     ]
   }
 }

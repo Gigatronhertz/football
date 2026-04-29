@@ -1,79 +1,83 @@
 from sklearn.cluster import KMeans
 import numpy as np
+import cv2
+
 
 class teamAssigner:
     def __init__(self):
-        self.team_colors = {}  # Store color for each bounding box of frames
-        self.player_team_dict = {}  # player: team
-
-    def get_kmeans_model(self, half_cropped_image_2d):
-        # Pass the 2D reshaped image to the KMeans model
-        model = KMeans(n_clusters=2, random_state=42, init="k-means++", n_init=1).fit(half_cropped_image_2d)
-        return model
+        self.team_colors = {}
+        self.player_team_dict = {}
+        self._centers   = None
+        self._team_map  = {}
 
     def get_player_color(self, frame, bbox):
-        # Crop the player region from the frame based on the bounding box
-        cropped_image = frame[int(bbox[1]):int(bbox[3]), int(bbox[0]):int(bbox[2])]
-        # Take the upper half of the cropped image
-        half_cropped_image = cropped_image[: cropped_image.shape[0] // 2, :]
-        # Reshape the cropped image to be a 2D array (num_pixels, 3)
-        half_cropped_image_2d = half_cropped_image.reshape(-1, 3)
+        x1, y1, x2, y2 = int(bbox[0]), int(bbox[1]), int(bbox[2]), int(bbox[3])
+        crop = frame[y1:y2, x1:x2]
+        if crop.size == 0:
+            return np.array([128.0, 128.0, 128.0])
 
-        # Fit KMeans on the 2D image array
-        model = self.get_kmeans_model(half_cropped_image_2d)
-        labels = model.labels_
+        # Mask out pitch green so we cluster kit pixels only
+        hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
+        green_mask = cv2.inRange(hsv,
+                                 np.array([35, 40, 40]),
+                                 np.array([85, 255, 255]))
+        kit_pixels = crop[green_mask == 0]
 
-        # Reshape the labels into the original image shape
-        clustered_image = labels.reshape(half_cropped_image.shape[0], half_cropped_image.shape[1])
+        # Fall back to full crop if almost everything was masked
+        pts = kit_pixels.reshape(-1, 3) if len(kit_pixels) >= 20 else crop.reshape(-1, 3)
+        if len(pts) < 4:
+            return np.array([128.0, 128.0, 128.0])
 
-        # Get the color clusters for the four corners of the cropped image
-        corner_cluster = [
-            clustered_image[0, 0],
-            clustered_image[0, -1],
-            clustered_image[-1, 0],
-            clustered_image[-1, -1],
-        ]
-
-        # Determine the background color based on the most common label in the corners
-        background_label = max(set(corner_cluster), key=corner_cluster.count)
-        player_label = 1 - background_label  # The player's color is the other label
-        return model.cluster_centers_[player_label]  # Return the player's color (cluster center)
+        km = KMeans(n_clusters=2, random_state=42, init='k-means++', n_init=1).fit(pts)
+        c0, c1 = km.cluster_centers_
+        # Kit colours are more saturated than skin/crowd — pick higher channel std
+        return c0 if np.std(c0) > np.std(c1) else c1
 
     def assign_team_color(self, frame, player_detections):
-        player_colors = []
-        for _, player_detection in player_detections.items():
-            bbox = player_detection["bbox"]
-            player_color = self.get_player_color(frame, bbox)
-            player_colors.append(player_color)
+        colors = []
+        for _, det in player_detections.items():
+            colors.append(self.get_player_color(frame, det['bbox']))
 
-        # Use KMeans to cluster the player colors into two teams
-        kmeans = KMeans(n_clusters=2, random_state=42, init="k-means++", n_init=10)
-        kmeans.fit(player_colors)
+        if len(colors) < 3:
+            km = KMeans(n_clusters=2, random_state=42, n_init=10).fit(colors)
+            self._centers  = km.cluster_centers_
+            self._team_map = {0: 1, 1: 2}
+            self.team_colors[1] = self._centers[0]
+            self.team_colors[2] = self._centers[1]
+            self.kmeans = km
+            return
 
-        # Store the resulting team colors
-        self.kmeans = kmeans
-        self.team_colors[1] = kmeans.cluster_centers_[0]
-        self.team_colors[2] = kmeans.cluster_centers_[1]
+        # 3-cluster: separates team A, team B, and goalkeeper/outlier
+        km3 = KMeans(n_clusters=3, random_state=42, init='k-means++', n_init=10).fit(colors)
+        counts = np.bincount(km3.labels_, minlength=3)
+
+        sorted_idx = np.argsort(counts)[::-1]
+        team_idx   = sorted_idx[:2]
+        outlier    = sorted_idx[2]
+
+        t0c = km3.cluster_centers_[team_idx[0]]
+        t1c = km3.cluster_centers_[team_idx[1]]
+        oc  = km3.cluster_centers_[outlier]
+        outlier_team = team_idx[0] if np.linalg.norm(oc - t0c) < np.linalg.norm(oc - t1c) else team_idx[1]
+
+        self._centers  = km3.cluster_centers_
+        self._team_map = {
+            int(team_idx[0]): 1,
+            int(team_idx[1]): 2,
+            int(outlier):     1 if outlier_team == team_idx[0] else 2,
+        }
+        self.team_colors[1] = self._centers[team_idx[0]]
+        self.team_colors[2] = self._centers[team_idx[1]]
+        self.kmeans = km3
 
     def get_player_team(self, frame, player_bbox, player_id):
-        # Return the team if the player has already been assigned one
         if player_id in self.player_team_dict:
             return self.player_team_dict[player_id]
 
-        # Get the player's color from the bounding box
-        player_color = self.get_player_color(frame, player_bbox)
+        color   = self.get_player_color(frame, player_bbox)
+        d1      = np.linalg.norm(color - self.team_colors[1])
+        d2      = np.linalg.norm(color - self.team_colors[2])
+        team_id = 1 if d1 <= d2 else 2
 
-        # Predict the team based on the color
-        team_id = self.kmeans.predict(player_color.reshape(1, -1))[0]
-        team_id += 1  # Ensure the team IDs are 1 and 2 (not 0 and 1)
-
-        if player_id == 87:
-            team_id = 1
-        elif player_id == 212:
-            team_id = 2
-
-        
-        # Store the player's team
         self.player_team_dict[player_id] = team_id
-
         return team_id

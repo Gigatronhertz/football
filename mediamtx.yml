@@ -1,0 +1,10 @@
+logLevel: info
+rtsp: no
+rtmp: yes
+rtmpAddress: :1935
+hls: no
+webrtc: no
+srt: no
+
+paths:
+  live/stream:

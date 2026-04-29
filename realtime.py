@@ -39,6 +39,448 @@ import torch
 from ultralytics import YOLO
 import supervision as sv
 
+# ── Dashboard HTTP server ────────────────────────────────────────────────────
+_latest_analytics: dict = {}
+_analytics_lock   = threading.Lock()
+
+_game_state_data: dict = {'state': 'pre_match'}
+_betting_wallets: dict = {}   # client_id → {'balance': float, 'bets': [...]}
+_betting_lock    = threading.Lock()
+_STARTING_BALANCE = 1000.0
+
+_DASHBOARD_HTML = """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Football Analysis</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { background: #0d1117; color: #e6edf3; font-family: 'Segoe UI', sans-serif; padding: 20px; }
+  h1 { text-align: center; font-size: 1.4rem; letter-spacing: 2px; text-transform: uppercase;
+       color: #58a6ff; margin-bottom: 12px; }
+  .game-banner { text-align: center; margin: 0 auto 18px; max-width: 1100px;
+                 padding: 8px 20px; border-radius: 8px; font-size: 0.85rem; font-weight: 700;
+                 letter-spacing: 2px; text-transform: uppercase; transition: all 0.4s; }
+  .banner-pre    { background: #21262d; color: #8b949e; border: 1px solid #30363d; }
+  .banner-live   { background: #1a3a1a; color: #3fb950; border: 1px solid #3fb950; }
+  .banner-half   { background: #3a3a1a; color: #e3b341; border: 1px solid #e3b341; }
+  .banner-ft     { background: #3a1a1a; color: #f85149; border: 1px solid #f85149; }
+  .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; max-width: 1100px; margin: 0 auto; }
+  .card { background: #161b22; border: 1px solid #30363d; border-radius: 10px; padding: 16px; }
+  .card h2 { font-size: 0.75rem; text-transform: uppercase; letter-spacing: 1px;
+              color: #8b949e; margin-bottom: 12px; }
+  .score { display: flex; justify-content: center; align-items: center; gap: 24px;
+           font-size: 3rem; font-weight: 700; }
+  .t1 { color: #58a6ff; } .t2 { color: #f85149; } .sep { color: #8b949e; }
+  .bar-row { margin-bottom: 10px; }
+  .bar-label { display: flex; justify-content: space-between; font-size: 0.8rem;
+               color: #8b949e; margin-bottom: 4px; }
+  .bar-track { background: #21262d; border-radius: 6px; height: 14px; overflow: hidden; }
+  .bar-fill { height: 100%; border-radius: 6px;
+              background: linear-gradient(90deg, #58a6ff, #f85149); transition: width 0.5s; }
+  .stat-row { display: flex; justify-content: space-between; padding: 6px 0;
+              border-bottom: 1px solid #21262d; font-size: 0.85rem; }
+  .stat-row:last-child { border-bottom: none; }
+  .stat-val { font-weight: 600; color: #e6edf3; }
+  table { width: 100%; border-collapse: collapse; font-size: 0.8rem; }
+  th { text-align: left; padding: 6px 8px; color: #8b949e; font-weight: 500;
+       border-bottom: 1px solid #30363d; }
+  td { padding: 5px 8px; border-bottom: 1px solid #21262d; }
+  .team1 { color: #58a6ff; } .team2 { color: #f85149; }
+  .badge { display: inline-block; padding: 2px 8px; border-radius: 4px; font-size: 0.7rem;
+           font-weight: 600; }
+  .badge1 { background: #1f3b5e; color: #58a6ff; } .badge2 { background: #3b1f1f; color: #f85149; }
+  .status { text-align: center; color: #8b949e; font-size: 0.75rem; margin-top: 16px; }
+  .pulse { display: inline-block; width: 8px; height: 8px; background: #3fb950;
+           border-radius: 50%; margin-right: 6px; animation: pulse 1.5s infinite; }
+  @keyframes pulse { 0%,100%{opacity:1} 50%{opacity:0.3} }
+  .full-width { grid-column: 1 / -1; }
+  /* Betting */
+  .bet-flex { display: flex; gap: 20px; flex-wrap: wrap; }
+  .bet-col  { flex: 1; min-width: 200px; }
+  .bet-input { width: 100%; background: #21262d; border: 1px solid #30363d; color: #e6edf3;
+               border-radius: 6px; padding: 7px 10px; font-size: 0.9rem; outline: none; }
+  .bet-input:focus { border-color: #58a6ff; }
+  .bet-btns { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 10px; }
+  .bet-btn { padding: 10px 6px; border-radius: 6px; cursor: pointer; font-size: 0.82rem;
+             font-weight: 700; text-align: center; transition: opacity 0.2s; border: 1px solid; }
+  .bet-btn:hover { opacity: 0.8; }
+  .bet-btn:disabled { opacity: 0.35; cursor: not-allowed; }
+  .btn-t1 { background: #1f3b5e; border-color: #58a6ff; color: #58a6ff; }
+  .btn-t2 { background: #3b1f1f; border-color: #f85149; color: #f85149; }
+  .bet-item { padding: 5px 0; border-bottom: 1px solid #21262d; font-size: 0.78rem; }
+  .bet-item:last-child { border-bottom: none; }
+  .bet-won  { color: #3fb950; } .bet-lost { color: #f85149; } .bet-open { color: #e3b341; }
+  .bet-draw { color: #8b949e; }
+  .label-sm { font-size: 0.72rem; color: #8b949e; margin-bottom: 5px; text-transform: uppercase; letter-spacing: 1px; }
+</style>
+</head>
+<body>
+<h1>&#9917; Football Live Analysis</h1>
+<div class="game-banner banner-pre" id="game-banner">Pre-Match</div>
+<div class="grid" id="grid">
+  <div class="card full-width" style="text-align:center;color:#8b949e;padding:40px">
+    Waiting for stream data...
+  </div>
+</div>
+<div class="status" id="status">Connecting...</div>
+
+<script>
+// ── Persistent client ID ─────────────────────────────────────────────────────
+let _clientId = localStorage.getItem('bet_client_id');
+if (!_clientId) {
+  _clientId = 'u_' + Math.random().toString(36).slice(2, 10);
+  localStorage.setItem('bet_client_id', _clientId);
+}
+
+let _lastState = null;
+let _lastOdds  = {team1: null, team2: null};
+
+// ── Game state banner ────────────────────────────────────────────────────────
+function updateBanner(state) {
+  if (state === _lastState) return;
+  _lastState = state;
+  const el = document.getElementById('game-banner');
+  const map = {
+    pre_match:   ['banner-pre',  'Pre-Match'],
+    in_progress: ['banner-live', '🔴 LIVE'],
+    half_time:   ['banner-half', 'Half Time'],
+    full_time:   ['banner-ft',   'Full Time'],
+  };
+  const [cls, label] = map[state] || ['banner-pre', state];
+  el.className = 'game-banner ' + cls;
+  el.textContent = label;
+}
+
+// ── Bet placement ────────────────────────────────────────────────────────────
+async function placeBet(team) {
+  const amount = parseFloat(document.getElementById('bet-amount').value);
+  if (!amount || amount < 1) { showBetMsg('Enter a valid amount (min $1)', '#f85149'); return; }
+  const odds = team === 1 ? _lastOdds.team1 : _lastOdds.team2;
+  if (!odds) { showBetMsg('Odds not available yet', '#f85149'); return; }
+  try {
+    const r = await fetch('/bet', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({client_id: _clientId, team, amount, odds}),
+    });
+    const d = await r.json();
+    if (d.ok) {
+      showBetMsg(`Bet placed! Balance: $${d.balance.toFixed(2)}`, '#3fb950');
+      refreshBetting();
+    } else {
+      showBetMsg(d.error || 'Error', '#f85149');
+    }
+  } catch(e) { showBetMsg('Network error', '#f85149'); }
+}
+
+function showBetMsg(msg, color) {
+  const el = document.getElementById('bet-msg');
+  if (el) { el.textContent = msg; el.style.color = color; }
+}
+
+async function refreshBetting() {
+  try {
+    const r = await fetch('/betting?client_id=' + _clientId);
+    if (!r.ok) return;
+    const d = await r.json();
+    const balEl = document.getElementById('bet-balance');
+    if (balEl) balEl.textContent = '$' + d.balance.toFixed(2);
+    const listEl = document.getElementById('bet-list');
+    if (listEl) {
+      if (!d.bets || d.bets.length === 0) {
+        listEl.innerHTML = '<span style="color:#8b949e">No bets yet</span>';
+      } else {
+        listEl.innerHTML = d.bets.slice().reverse().map(b => {
+          const teamLabel = b.team === 1 ? '<span class="t1">Team 1</span>' : '<span class="t2">Team 2</span>';
+          const statusCls = {won:'bet-won', lost:'bet-lost', open:'bet-open', draw:'bet-draw'}[b.status] || '';
+          const result = b.status === 'open' ? '' : (b.status === 'won' ? ` → +$${b.payout.toFixed(2)}` : b.status === 'draw' ? ' → Returned' : ' → Lost');
+          return `<div class="bet-item"><span class="${statusCls}">[${b.status.toUpperCase()}]</span> ${teamLabel} $${b.amount.toFixed(2)} @ ${b.odds}x${result}</div>`;
+        }).join('');
+      }
+    }
+  } catch(e) {}
+}
+
+// ── Analytics bars ───────────────────────────────────────────────────────────
+function bar(label, t1, t2) {
+  return `<div class="bar-row">
+    <div class="bar-label"><span class="t1">Team 1  ${t1}%</span><span class="t2">${t2}%  Team 2</span></div>
+    <div class="bar-track"><div class="bar-fill" style="width:${t1}%"></div></div>
+  </div>`;
+}
+
+function fmt(d) {
+  if (!d) return;
+  const g = document.getElementById('grid');
+  const bp = d.ball_possession_team;
+  const bpLabel = bp===1?'<span class="badge badge1">Team 1</span>':bp===2?'<span class="badge badge2">Team 2</span>':'<span class="badge" style="background:#21262d">None</span>';
+  let rows = d.players.sort((a,b)=>a.team-b.team).map(p => {
+    const cls = p.team===1?'badge1':'badge2';
+    const wp = p.world_pos ? `${p.world_pos[0]}, ${p.world_pos[1]}` : '—';
+    return `<tr>
+      <td><span class="badge ${cls}">#${p.id}</span></td>
+      <td>${p.team===1?'<span class="team1">Team 1</span>':'<span class="team2">Team 2</span>'}</td>
+      <td>${p.speed_kmh} km/h</td>
+      <td>${p.distance_m} m</td>
+      <td style="color:#8b949e;font-size:0.75rem">${wp}</td>
+    </tr>`;
+  }).join('');
+  const ballInfo = d.ball
+    ? `${d.ball.world_pos[0]}, ${d.ball.world_pos[1]} &nbsp;|&nbsp; ${d.ball.speed_ms} m/s`
+    : '—';
+
+  // update odds display
+  const odds = d.odds || {};
+  _lastOdds = {team1: odds.team1 || null, team2: odds.team2 || null};
+  const o1El = document.getElementById('odds-t1');
+  const o2El = document.getElementById('odds-t2');
+  if (o1El) o1El.textContent = odds.team1 ? '@ ' + odds.team1 + 'x' : '@ —';
+  if (o2El) o2El.textContent = odds.team2 ? '@ ' + odds.team2 + 'x' : '@ —';
+
+  // enable/disable bet buttons based on game state
+  const live = d.game_state === 'in_progress';
+  ['btn-team1','btn-team2'].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) el.disabled = !live;
+  });
+
+  g.innerHTML = `
+    <div class="card"><h2>Score</h2>
+      <div class="score"><span class="t1">${d.score.team1}</span><span class="sep">—</span><span class="t2">${d.score.team2}</span></div>
+      <div style="text-align:center;color:#8b949e;font-size:0.72rem;margin-top:6px">OCR &nbsp;|&nbsp; Geometry: <span class="t1">${(d.geometry_score||{}).team1||0}</span> — <span class="t2">${(d.geometry_score||{}).team2||0}</span></div>
+      ${d.goal_event ? `<div style="text-align:center;margin-top:8px;padding:6px;background:#1f3b1f;border-radius:6px;color:#3fb950;font-weight:700;font-size:0.9rem">&#9917; GOAL! Team ${d.goal_event.team}</div>` : ''}
+    </div>
+    <div class="card"><h2>Match Info</h2>
+      <div class="stat-row"><span>Frame</span><span class="stat-val">${d.frame}</span></div>
+      <div class="stat-row"><span>FPS</span><span class="stat-val">${d.fps}</span></div>
+      <div class="stat-row"><span>Ball Possession</span><span class="stat-val">${bpLabel}</span></div>
+      <div class="stat-row"><span>Pressure</span><span class="stat-val">${d.pressure}%</span></div>
+      <div class="stat-row"><span>Players T1 / T2</span><span class="stat-val">${d.player_count.team1} / ${d.player_count.team2}</span></div>
+      <div class="stat-row"><span>Ball Position</span><span class="stat-val" style="font-size:0.8rem">${ballInfo}</span></div>
+    </div>
+    <div class="card full-width" id="betting-card"><h2>&#127922; Live Betting — Practice Mode</h2>
+      <div class="bet-flex">
+        <div class="bet-col">
+          <div class="stat-row" style="margin-bottom:10px">
+            <span>Your Balance</span>
+            <span class="stat-val" id="bet-balance">$${_STARTING_BALANCE.toFixed ? _STARTING_BALANCE.toFixed(2) : '1000.00'}</span>
+          </div>
+          <div class="label-sm">Bet Amount ($)</div>
+          <input id="bet-amount" class="bet-input" type="number" min="1" value="50" step="10">
+          <div class="bet-btns">
+            <button id="btn-team1" class="bet-btn btn-t1" onclick="placeBet(1)" disabled>
+              Team 1<br><span id="odds-t1" style="font-size:0.72rem">@ —</span>
+            </button>
+            <button id="btn-team2" class="bet-btn btn-t2" onclick="placeBet(2)" disabled>
+              Team 2<br><span id="odds-t2" style="font-size:0.72rem">@ —</span>
+            </button>
+          </div>
+          <div id="bet-msg" style="margin-top:8px;font-size:0.8rem;min-height:18px;color:#8b949e"></div>
+        </div>
+        <div class="bet-col">
+          <div class="label-sm">Your Bets</div>
+          <div id="bet-list" style="max-height:180px;overflow-y:auto">
+            <span style="color:#8b949e;font-size:0.8rem">No bets yet</span>
+          </div>
+        </div>
+      </div>
+    </div>
+    <div class="card full-width"><h2>Analytics</h2>
+      ${bar('Possession', d.possession_pct.team1, d.possession_pct.team2)}
+      ${bar('Momentum', d.momentum_pct.team1, d.momentum_pct.team2)}
+      ${bar('Likely to Score', d.likely_to_score_pct.team1, d.likely_to_score_pct.team2)}
+      ${bar('Game Intensity', d.game_intensity_pct.team1, d.game_intensity_pct.team2)}
+    </div>
+    <div class="card full-width"><h2>Minimap (from in-game overlay)</h2>
+      <canvas id="mm" width="630" height="408" style="width:100%;background:#1a4a1a;border-radius:6px;display:block"></canvas>
+    </div>
+    <div class="card full-width"><h2>Players</h2>
+      <table><thead><tr><th>ID</th><th>Team</th><th>Speed</th><th>Distance</th><th>World Pos (m)</th></tr></thead>
+      <tbody>${rows}</tbody></table>
+    </div>`;
+
+  // re-attach bet state after innerHTML rewrite
+  refreshBetting();
+}
+
+function drawMinimap(d) {
+  const cv = document.getElementById('mm');
+  if (!cv || !d.minimap) return;
+  const ctx = cv.getContext('2d');
+  const W = cv.width, H = cv.height;
+  ctx.fillStyle = '#1a4a1a'; ctx.fillRect(0, 0, W, H);
+  ctx.strokeStyle = 'rgba(255,255,255,0.4)'; ctx.lineWidth = 1;
+  ctx.strokeRect(10, 10, W-20, H-20);
+  ctx.beginPath(); ctx.arc(W/2, H/2, H*0.18, 0, Math.PI*2); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(W/2, 10); ctx.lineTo(W/2, H-10); ctx.stroke();
+  const pa = {x: 10, w: (W-20)*0.157, h: (H-20)*0.588, yOff: (H-20)*0.206};
+  ctx.strokeRect(pa.x, 10+pa.yOff, pa.w, pa.h);
+  ctx.strokeRect(W-10-pa.w, 10+pa.yOff, pa.w, pa.h);
+  function toCanvas(wx, wy) { return [10 + (wx / 105) * (W-20), 10 + (wy / 68) * (H-20)]; }
+  const colors = {team1: '#58a6ff', team2: '#f85149'};
+  for (const [key, col] of Object.entries(colors)) {
+    (d.minimap[key] || []).forEach(([wx, wy]) => {
+      const [cx, cy] = toCanvas(wx, wy);
+      ctx.beginPath(); ctx.arc(cx, cy, 5, 0, Math.PI*2);
+      ctx.fillStyle = col; ctx.fill();
+      ctx.strokeStyle = '#000'; ctx.lineWidth = 1; ctx.stroke();
+    });
+  }
+  if (d.minimap.ball) {
+    const [cx, cy] = toCanvas(d.minimap.ball[0], d.minimap.ball[1]);
+    ctx.beginPath(); ctx.arc(cx, cy, 4, 0, Math.PI*2);
+    ctx.fillStyle = '#fff'; ctx.fill();
+  }
+}
+
+const _STARTING_BALANCE = 1000;
+
+async function poll() {
+  try {
+    const r = await fetch('/analytics');
+    if (r.ok) {
+      const d = await r.json();
+      if (d && d.frame !== undefined) {
+        updateBanner(d.game_state || 'pre_match');
+        fmt(d);
+        drawMinimap(d);
+        document.getElementById('status').innerHTML =
+          '<span class="pulse"></span>Live &nbsp;|&nbsp; Last update: ' + new Date().toLocaleTimeString();
+      }
+    }
+  } catch(e) {}
+  setTimeout(poll, 1000);
+}
+poll();
+</script>
+</body>
+</html>"""
+
+
+def _calc_odds(likely_pct: dict) -> dict:
+    """Convert likely_to_score_pct → decimal odds with 10% house margin."""
+    p1 = max(0.05, min(0.95, likely_pct.get('team1', 50) / 100))
+    p2 = 1 - p1
+    margin = 0.10
+    return {
+        'team1': round((1 / p1) * (1 - margin), 2),
+        'team2': round((1 / p2) * (1 - margin), 2),
+    }
+
+
+def _start_dashboard(port: int = 8080):
+    """Start a lightweight HTTP server for the analytics dashboard."""
+    try:
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        import urllib.parse as _up
+
+        class _Handler(BaseHTTPRequestHandler):
+            def log_message(self, *a): pass
+
+            def _json(self, obj, status=200):
+                data = json.dumps(obj).encode()
+                self.send_response(status)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Access-Control-Allow-Origin', '*')
+                self.end_headers()
+                self.wfile.write(data)
+
+            def do_OPTIONS(self):
+                self.send_response(204)
+                self.send_header('Access-Control-Allow-Origin', '*')
+                self.send_header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS')
+                self.send_header('Access-Control-Allow-Headers', 'Content-Type')
+                self.end_headers()
+
+            def do_GET(self):
+                path = self.path.split('?')[0]
+                qs   = _up.parse_qs(self.path[self.path.find('?')+1:]) if '?' in self.path else {}
+
+                if path == '/analytics':
+                    with _analytics_lock:
+                        data = json.dumps(_latest_analytics).encode()
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'application/json')
+                    self.send_header('Access-Control-Allow-Origin', '*')
+                    self.end_headers()
+                    self.wfile.write(data)
+
+                elif path == '/betting':
+                    cid = (qs.get('client_id', [''])[0] or '').strip()
+                    with _betting_lock:
+                        if cid not in _betting_wallets:
+                            _betting_wallets[cid] = {'balance': _STARTING_BALANCE, 'bets': []}
+                        w = _betting_wallets[cid]
+                        self._json({'balance': round(w['balance'], 2), 'bets': list(w['bets'])})
+
+                elif path == '/state':
+                    self._json(_game_state_data)
+
+                elif path in ('/', '/index.html'):
+                    body = _DASHBOARD_HTML.encode()
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'text/html; charset=utf-8')
+                    self.end_headers()
+                    self.wfile.write(body)
+
+                else:
+                    self.send_response(404); self.end_headers()
+
+            def do_POST(self):
+                length = int(self.headers.get('Content-Length', 0))
+                body   = self.rfile.read(length) if length else b'{}'
+                try:
+                    req = json.loads(body)
+                except Exception:
+                    self._json({'ok': False, 'error': 'Invalid JSON'}, 400); return
+
+                if self.path == '/bet':
+                    cid    = str(req.get('client_id', '')).strip()
+                    team   = int(req.get('team', 0))
+                    amount = float(req.get('amount', 0))
+                    odds   = float(req.get('odds', 0))
+
+                    if not cid:
+                        self._json({'ok': False, 'error': 'Missing client_id'}); return
+                    if team not in (1, 2):
+                        self._json({'ok': False, 'error': 'team must be 1 or 2'}); return
+                    if amount < 1:
+                        self._json({'ok': False, 'error': 'Minimum bet is $1'}); return
+                    if odds <= 1:
+                        self._json({'ok': False, 'error': 'Invalid odds'}); return
+
+                    gs = _game_state_data.get('state', 'pre_match')
+                    if gs != 'in_progress':
+                        self._json({'ok': False, 'error': f'Betting closed ({gs})'}); return
+
+                    amount = round(amount, 2)
+                    with _betting_lock:
+                        if cid not in _betting_wallets:
+                            _betting_wallets[cid] = {'balance': _STARTING_BALANCE, 'bets': []}
+                        w = _betting_wallets[cid]
+                        if w['balance'] < amount:
+                            self._json({'ok': False,
+                                        'error': f'Insufficient balance (${w["balance"]:.2f})'}); return
+                        w['balance'] -= amount
+                        bet = {'id': len(w['bets']), 'team': team, 'amount': amount,
+                               'odds': round(odds, 2), 'status': 'open', 'payout': 0.0}
+                        w['bets'].append(bet)
+                        self._json({'ok': True, 'bet': bet, 'balance': round(w['balance'], 2)})
+                else:
+                    self.send_response(404); self.end_headers()
+
+        srv = HTTPServer(('0.0.0.0', port), _Handler)
+        print(f"[dashboard] Listening on http://0.0.0.0:{port}", flush=True)
+        srv.serve_forever()
+    except Exception as e:
+        print(f"[dashboard] Failed to start: {e}", flush=True)
+
+
+threading.Thread(target=_start_dashboard, daemon=True).start()
+# ────────────────────────────────────────────────────────────────────────────
+
 from teams_assigner.team_assigner import teamAssigner
 from player_ball_assigner.player_ball_assigner import PlayerBallAssigner
 from utils.bbox_utils import get_foot_position, measure_distance
@@ -58,7 +500,7 @@ ALPHA        = 0.60
 GOAL_DUR     = 90          # frames for GOAL! banner
 CAL_FILE     = 'calibration.json'
 M_PER_PX     = 0.10        # fallback if no calibration
-SCORE_ROI    = (0, 0, 78, 44)
+SCORE_ROI    = (85, 100, 420, 130)  # EA FC: full score row CHE 0•0 ARS, stops before time row
 
 # Standard pitch dimensions (metres)
 PITCH_LEN    = 105.0
@@ -739,59 +1181,167 @@ class _IntensityTracker:
 
 
 # ════════════════════════════════════════════════════════════════════════════
-# Score OCR (background thread)
+# Scene cut detector
+# ════════════════════════════════════════════════════════════════════════════
+class _SceneCutDetector:
+    """Detects hard cuts (replay, celebration) via inter-frame difference."""
+    def __init__(self, threshold=30.0):
+        self._prev  = None
+        self._thresh = threshold
+
+    def is_cut(self, frame) -> bool:
+        small = cv2.resize(frame, (160, 90))
+        if self._prev is None:
+            self._prev = small
+            return False
+        diff = float(np.mean(np.abs(small.astype(np.float32)
+                                    - self._prev.astype(np.float32))))
+        self._prev = small
+        return diff > self._thresh
+
+
+# ════════════════════════════════════════════════════════════════════════════
+# Minimap reader — extracts player world positions from in-game minimap
+# ════════════════════════════════════════════════════════════════════════════
+class _MinimapReader:
+    """
+    Reads team player positions and ball from the EA FC tactical minimap.
+    Uses fixed fractional bounds — the minimap is always at the same position
+    in EA FC regardless of resolution.
+    Measured from 1920x1080: pitch area x=815-1105, y=845-1020
+    """
+    # Pitch area as fraction of frame (EA FC bottom-centre minimap)
+    _PX1, _PX2 = 0.425, 0.578   # ~x=815-1110 in 1920px
+    _PY1, _PY2 = 0.783, 0.948   # ~y=846-1024 in 1080px
+
+    def __init__(self):
+        self._bounds = None
+
+    def update(self, frame, team_colors: dict):
+        """
+        Args:
+            frame: BGR frame
+            team_colors: {team_id: (B, G, R)} — from teamAssigner
+        Returns:
+            positions: {team_id: [(wx, wy), ...]}  world coords in metres
+            ball_wp:   (wx, wy) or None
+        """
+        fh, fw = frame.shape[:2]
+        px1 = int(self._PX1 * fw);  py1 = int(self._PY1 * fh)
+        px2 = int(self._PX2 * fw);  py2 = int(self._PY2 * fh)
+        pw  = max(px2 - px1, 1);    ph  = max(py2 - py1, 1)
+        self._bounds = (px1, py1, pw, ph)
+
+        crop = frame[py1:py1+ph, px1:px1+pw]
+        hsv  = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
+
+        def _world(cx, cy):
+            return (round(cx / pw * PITCH_LEN, 1),
+                    round(cy / ph * PITCH_WID, 1))
+
+        positions = {}
+        for tid, bgr in team_colors.items():
+            b, g, r = int(bgr[0]), int(bgr[1]), int(bgr[2])
+            pixel = np.uint8([[[b, g, r]]])
+            hc = cv2.cvtColor(pixel, cv2.COLOR_BGR2HSV)[0][0]
+            h, s, v = int(hc[0]), int(hc[1]), int(hc[2])
+            lo = np.array([max(0,   h-18), max(40, s-70), max(60, v-70)])
+            hi = np.array([min(179, h+18), 255,           255          ])
+            if h <= 18:   # red wraps around
+                mask  = cv2.inRange(hsv, np.array([0,   lo[1], lo[2]]), np.array([h+18, 255, 255]))
+                mask |= cv2.inRange(hsv, np.array([161, lo[1], lo[2]]), np.array([179,  255, 255]))
+            else:
+                mask = cv2.inRange(hsv, lo, hi)
+            mask = cv2.erode(mask, None)
+            mask = cv2.dilate(mask, None, iterations=2)
+            cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            pts = []
+            for c in cnts:
+                if 4 < cv2.contourArea(c) < 250:
+                    M = cv2.moments(c)
+                    if M['m00'] > 0:
+                        pts.append(_world(M['m10']/M['m00'], M['m01']/M['m00']))
+            positions[tid] = pts
+
+        # Ball: bright yellow/orange dot
+        ball_mask  = cv2.inRange(hsv, np.array([18, 120, 180]), np.array([40, 255, 255]))
+        ball_mask |= cv2.inRange(hsv, np.array([0,  0,   230]), np.array([179, 25, 255]))
+        bcnts, _ = cv2.findContours(ball_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        ball_wp = None
+        for c in bcnts:
+            if 2 < cv2.contourArea(c) < 100:
+                M = cv2.moments(c)
+                if M['m00'] > 0:
+                    ball_wp = _world(M['m10']/M['m00'], M['m01']/M['m00'])
+                    break
+
+        return positions, ball_wp
+
+
+# ════════════════════════════════════════════════════════════════════════════
+# Score tracker — visual change-detection (replaces OCR)
 # ════════════════════════════════════════════════════════════════════════════
 class _ScoreReader:
-    def __init__(self, enabled=True):
-        self.scores    = {1: 0, 2: 0}
-        self._goal     = 0
-        self._busy     = False
-        self._lock     = threading.Lock()
-        self._prev_sig = None
-        self._reader   = None
-        self.ready     = False
-        if enabled:
-            threading.Thread(target=self._init, daemon=True).start()
-        else:
-            print("Score OCR disabled.")
+    """Tracks EA FC score via pixel-change detection.
 
-    def _init(self):
-        try:
-            import easyocr
-            self._reader = easyocr.Reader(['en'], gpu=False, verbose=False)
-            self.ready   = True
-            print("Score OCR ready.")
-        except Exception as e:
-            print(f"easyocr not available ({e}).")
+    The EA FC scoreboard font defeats easyocr.  Instead we:
+    1. Watch two digit zones (left = team-1, right = team-2).
+    2. Detect when the scoreboard vanishes (replay/celebration) then reappears.
+    3. Whichever zone looks different after reappearing → that team scored +1.
+    Works for any score 0–100+ without needing to read absolute digit values.
+    """
+    _Y1, _Y2   = 100, 130    # score row in pixels
+    _LX1, _LX2 = 218, 278   # team-1 digit zone (wide enough for 2 digits)
+    _RX1, _RX2 = 295, 365   # team-2 digit zone
+    _MIN_WHITE = 30          # total white pixels below this → scoreboard hidden
+
+    def __init__(self, enabled=True):
+        self.scores  = {1: 0, 2: 0}
+        self._goal   = 0
+        self._lock   = threading.Lock()
+        self._l_ref  = None
+        self._r_ref  = None
+        self._hidden = True
+        self.ready   = True
+        if enabled:
+            print("Score tracker ready.")
+        else:
+            print("Score tracking disabled.")
 
     def tick(self, frame):
-        if not self.ready or self._busy:
-            return
-        x1, y1, x2, y2 = SCORE_ROI
-        region = frame[y1:y2, x1:x2]
-        sig = region[::4, ::4, 0].tobytes()
-        if sig == self._prev_sig:
-            return
-        self._prev_sig = sig
-        self._busy = True
-        threading.Thread(target=self._work, args=(region.copy(),),
-                         daemon=True).start()
+        l_crop = frame[self._Y1:self._Y2, self._LX1:self._LX2]
+        r_crop = frame[self._Y1:self._Y2, self._RX1:self._RX2]
+        visible = (self._white_px(l_crop) + self._white_px(r_crop)) >= self._MIN_WHITE
 
-    def _work(self, img):
-        try:
-            res  = self._reader.readtext(img, detail=0, allowlist='0123456789')
-            nums = [int(t) for r in res
-                    for t in re.findall(r'\d+', r) if int(t) <= 15]
-            if len(nums) >= 2:
-                s1, s2 = nums[0], nums[1]
-                with self._lock:
-                    if s1 > self.scores[1]: self._goal = 1
-                    elif s2 > self.scores[2]: self._goal = 2
-                    self.scores[1], self.scores[2] = s1, s2
-        except Exception:
-            pass
-        finally:
-            self._busy = False
+        if not visible:
+            self._hidden = True
+            return
+
+        if self._hidden:
+            if self._l_ref is not None:
+                ld = self._diff(l_crop, self._l_ref)
+                rd = self._diff(r_crop, self._r_ref)
+                if max(ld, rd) > 0.12:
+                    scorer = 1 if ld >= rd else 2
+                    with self._lock:
+                        self.scores[scorer] += 1
+                        self._goal = scorer
+            self._l_ref = l_crop.copy()
+            self._r_ref = r_crop.copy()
+            self._hidden = False
+
+    @staticmethod
+    def _white_px(crop):
+        if crop.size == 0:
+            return 0
+        hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
+        return int(((hsv[:,:,1] < 50) & (hsv[:,:,2] > 180)).sum())
+
+    @staticmethod
+    def _diff(a, b):
+        if a.shape != b.shape:
+            b = cv2.resize(b, (a.shape[1], a.shape[0]))
+        return float(np.mean(np.abs(a.astype(np.float32) - b.astype(np.float32)))) / 255.0
 
     @property
     def current(self):
@@ -803,6 +1353,186 @@ class _ScoreReader:
             g = self._goal; self._goal = 0
         return g
 
+    @property
+    def scoreboard_visible(self) -> bool:
+        return not self._hidden
+
+
+# ════════════════════════════════════════════════════════════════════════════
+# Game state detector
+# ════════════════════════════════════════════════════════════════════════════
+# Clock reader — reads match minutes from the EA FC time display
+# ════════════════════════════════════════════════════════════════════════════
+class _ClockReader:
+    """Estimates the tens digit of the match clock from the EA FC scoreboard.
+
+    EA FC clock format:  MM:SS  (e.g. "45:12")
+    We analyse only the tens digit of minutes, which changes every 10 game
+    minutes, using 7-segment geometry (fractional zone brightness).
+
+    Pixel coordinates (1920x1080):
+      Score row  y = 100–130   (CHE 0•0 ARS)
+      Clock row  y = 131–147   (MM:SS, centred ~x 256–318)
+      Tens digit x = 256–272
+    """
+    _CY1, _CY2   = 131, 147
+    _CTX1, _CTX2 = 256, 272   # tens digit of minutes only
+    _MIN_WHITE   = 8
+
+    def __init__(self):
+        self._last = -1   # last successfully estimated minute value (×10)
+
+    def tick(self, frame) -> int:
+        """Return minute estimate (0/10/20/30/40/50/80/90) or -1 if not visible."""
+        crop = frame[self._CY1:self._CY2, self._CTX1:self._CTX2]
+        if crop.size == 0:
+            return self._last
+        gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+        _, binary = cv2.threshold(gray, 150, 255, cv2.THRESH_BINARY)
+        if int(binary.sum() / 255) < self._MIN_WHITE:
+            return self._last   # clock hidden — keep last known value
+
+        h = max(1, binary.shape[0])
+        w = max(1, binary.shape[1])
+
+        def zone(r1f, r2f, c1f, c2f) -> float:
+            r1 = max(0, int(r1f * h)); r2 = max(r1 + 1, int(r2f * h))
+            c1 = max(0, int(c1f * w)); c2 = max(c1 + 1, int(c2f * w))
+            patch = binary[r1:r2, c1:c2]
+            return float(patch.mean()) / 255 if patch.size else 0.0
+
+        # Sample five 7-segment zones
+        top      = zone(0.00, 0.20, 0.20, 0.80)   # top horizontal
+        mid      = zone(0.40, 0.60, 0.10, 0.90)   # middle horizontal
+        bot      = zone(0.80, 1.00, 0.20, 0.80)   # bottom horizontal
+        top_left = zone(0.05, 0.45, 0.00, 0.30)   # top-left vertical
+        bot_left = zone(0.55, 0.95, 0.00, 0.30)   # bottom-left vertical
+
+        T = 0.18   # activation threshold
+
+        has_top = top      > T
+        has_mid = mid      > T
+        has_bot = bot      > T
+        has_tl  = top_left > T
+        has_bl  = bot_left > T
+
+        # Classify using segment pattern
+        if not has_mid:
+            minute = 0    # 0, 1, 7  → early first half
+        elif not has_top and has_tl:
+            minute = 40   # "4" → 40-49 min (near half-time)
+        elif has_top and has_tl and not has_bl and has_bot:
+            minute = 90   # "9" → 90+ min (near full-time)
+        elif has_top and has_tl and has_bl and has_bot:
+            minute = 80   # "8" or "6" → 60-89 min
+        elif has_top and not has_tl:
+            minute = 30   # "3" or "2" → 20-39 min
+        else:
+            minute = 50   # "5" → 50-59 min
+
+        self._last = minute
+        return minute
+
+    @property
+    def last(self) -> int:
+        return self._last
+
+
+# ════════════════════════════════════════════════════════════════════════════
+# Game state detector — clock-aware
+# ════════════════════════════════════════════════════════════════════════════
+class _GameStateDetector:
+    """Detects match lifecycle using scoreboard visibility AND match clock.
+
+    States:  pre_match → in_progress → half_time → in_progress → full_time
+
+    Detection logic
+    ───────────────
+    Half-time : scoreboard hidden  AND  last clock minute == 40  (tens digit = "4")
+                for at least CONFIRM_FRAMES consecutive frames.
+    Full-time : scoreboard hidden  AND  last clock minute >= 80  (tens digit = "8"/"9")
+                for at least CONFIRM_FRAMES frames  (only after half_time already seen).
+
+    CONFIRM_FRAMES = 300 (~12 s at 25 fps) — long enough to skip over goal
+    replays (typically 5-20 s) but fires well inside any half-time/FT break.
+    """
+    CONFIRM_FRAMES = 300
+
+    def __init__(self):
+        self.state         = 'pre_match'
+        self._visible_ever = False
+        self._half_seen    = False
+        self._hidden_run   = 0
+        self._last_minute  = -1
+        self._settled      = False
+        self._lock         = threading.Lock()
+
+    def tick(self, scoreboard_visible: bool, clock_minute: int = -1):
+        with self._lock:
+            # Update last-known clock minute whenever we have a reading
+            if clock_minute >= 0:
+                self._last_minute = clock_minute
+
+            if scoreboard_visible:
+                self._visible_ever = True
+                if self.state == 'pre_match':
+                    self.state = 'in_progress'
+                    print("[game] Game started → in_progress", flush=True)
+                elif self.state == 'half_time':
+                    self.state = 'in_progress'
+                    print("[game] Second half → in_progress", flush=True)
+                self._hidden_run = 0
+                return
+
+            if not self._visible_ever or self.state != 'in_progress':
+                return
+
+            self._hidden_run += 1
+            if self._hidden_run < self.CONFIRM_FRAMES:
+                return   # brief absence — replay / celebration, keep waiting
+
+            if not self._half_seen:
+                # Half-time requires tens digit = "4" (40-49 min)
+                if self._last_minute == 40:
+                    self.state       = 'half_time'
+                    self._half_seen  = True
+                    self._hidden_run = 0
+                    print(f"[game] Half time (clock ~45') → half_time", flush=True)
+            else:
+                # Full-time requires tens digit "8" or "9" (80-99 min)
+                if self._last_minute >= 80:
+                    self.state = 'full_time'
+                    print(f"[game] Full time (clock ~90') → full_time", flush=True)
+
+    @property
+    def current(self) -> str:
+        with self._lock:
+            return self.state
+
+
+def _settle_bets(score: dict):
+    """Settle all open bets at full-time. score = {1: int, 2: int}."""
+    s1, s2 = score.get(1, 0), score.get(2, 0)
+    winner = 1 if s1 > s2 else (2 if s2 > s1 else 0)   # 0 = draw
+    with _betting_lock:
+        for w in _betting_wallets.values():
+            for bet in w['bets']:
+                if bet['status'] != 'open':
+                    continue
+                if winner == 0:
+                    bet['status'] = 'draw'
+                    bet['payout'] = bet['amount']
+                    w['balance'] += bet['amount']
+                elif bet['team'] == winner:
+                    payout = round(bet['amount'] * bet['odds'], 2)
+                    bet['status'] = 'won'
+                    bet['payout'] = payout
+                    w['balance'] += payout
+                else:
+                    bet['status'] = 'lost'
+                    bet['payout'] = 0.0
+    print(f"[betting] Bets settled — winner: {'Team '+str(winner) if winner else 'Draw'}", flush=True)
+
 
 # ════════════════════════════════════════════════════════════════════════════
 # Main analyser
@@ -811,7 +1541,8 @@ class RealTimeFootballAnalyzer:
 
     def __init__(self, video_path, model_path='models/best.pt',
                  frame_skip=1, imgsz=320, conf=0.25, delay_ms=1,
-                 half=False, ocr=True, headless=False, rtmp_out=None):
+                 half=False, ocr=True, headless=False, rtmp_out=None,
+                 json_interval=30):
         # Auto-detect CUDA device; fall back to CPU
         self._device = '0' if torch.cuda.is_available() else 'cpu'
         self._half   = half and torch.cuda.is_available()
@@ -819,11 +1550,15 @@ class RealTimeFootballAnalyzer:
               f"cores={_cores}  imgsz={imgsz}  skip={frame_skip}  delay={delay_ms}ms")
 
         self.video_path = video_path
-        self.headless   = headless
-        self.rtmp_out   = rtmp_out
+        self.headless        = headless
+        self.rtmp_out        = rtmp_out
+        self._json_interval  = json_interval
         self._is_live   = video_path.startswith(('rtmp://', 'rtsp://', 'http://', 'https://'))
         self.model      = YOLO(model_path)
-        self.tracker    = sv.ByteTrack()
+        self.tracker    = sv.ByteTrack(lost_track_buffer=90,
+                                       track_activation_threshold=0.25,
+                                       minimum_matching_threshold=0.8,
+                                       frame_rate=30)
         self.frame_skip = frame_skip
         self.imgsz      = imgsz
         self.conf       = conf
@@ -849,7 +1584,11 @@ class RealTimeFootballAnalyzer:
         self.likely_smooth      = {1: 50.0, 2: 50.0}
         self.pressure_smooth    = 50.0
 
-        self.intensity_tracker = _IntensityTracker()
+        self.intensity_tracker   = _IntensityTracker()
+        self.scene_cut_detector  = _SceneCutDetector()
+        self.minimap_reader      = _MinimapReader()
+        self.clock_reader        = _ClockReader()
+        self.game_state_detector = _GameStateDetector()
         self.goal_flash      = 0
         self.goal_flash_team = 0
 
@@ -862,6 +1601,9 @@ class RealTimeFootballAnalyzer:
 
         self._prev_holder    = -1
         self._prev_ball_wp   = None
+        self._goal_cooldown  = 0     # frames remaining before another goal can fire
+        self._goal_event     = None  # set for one JSON tick then cleared
+        self._geometry_goals = {1: 0, 2: 0}  # score tracked by geometry
         self.last_players    = {}
         self.last_referees   = {}
         self.last_ball_bbox  = None
@@ -906,6 +1648,16 @@ class RealTimeFootballAnalyzer:
 
         return players, referees, ball_bbox
 
+    # ── Scene helpers ────────────────────────────────────────────────────────
+
+    def _detect_celebration(self, frame) -> bool:
+        """Detect EA FC goal celebration (purple/pink banner covers bottom centre)."""
+        fh, fw = frame.shape[:2]
+        roi = frame[int(fh*0.74):int(fh*0.92), int(fw*0.25):int(fw*0.75)]
+        hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+        purple = cv2.inRange(hsv, np.array([125, 60, 60]), np.array([165, 255, 255]))
+        return float(purple.sum()) / max(purple.size * 255, 1) > 0.12
+
     # ── Analytics ────────────────────────────────────────────────────────────
 
     def _infer_attack_dir(self, world_pos):
@@ -939,7 +1691,10 @@ class RealTimeFootballAnalyzer:
         t = b1 + b2 or 1
         return {1: b1/t*100, 2: b2/t*100}
 
-    def _likely_to_score(self, holder_team, ball_wp, world_pos, pressure):
+    def _likely_to_score(self, holder_team, ball_wp, world_pos, pressure,
+                         team_map=None):
+        if team_map is None:
+            team_map = self.player_team_map
         ctrl   = self.team_ball_control
         recent = ctrl[-90:] if len(ctrl) >= 90 else ctrl
         m1 = m2 = 0.5
@@ -953,9 +1708,8 @@ class RealTimeFootballAnalyzer:
 
         # attacking zone presence
         if self.pitch and world_pos:
-            att1 = self.pitch.zone_attackers(world_pos, self.player_team_map, 1, self.attack_dir)
-            att2 = self.pitch.zone_attackers(world_pos, self.player_team_map, 2, self.attack_dir)
-            total_players = max(1, len(world_pos))
+            att1 = self.pitch.zone_attackers(world_pos, team_map, 1, self.attack_dir)
+            att2 = self.pitch.zone_attackers(world_pos, team_map, 2, self.attack_dir)
             az1 = min(1.0, att1 / 5)
             az2 = min(1.0, att2 / 5)
         else:
@@ -1221,9 +1975,12 @@ class RealTimeFootballAnalyzer:
         cv2.putText(frame, dir2, (fw - pad - tw, lbl_y),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.44, c2, 1)
 
-        # ── OCR region indicator (small cyan outline so you can verify placement)
+        # ── Score tracker region indicator (doubled thickness, two zone boxes)
         x1, y1, x2, y2 = SCORE_ROI
-        cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 255, 255), 1)
+        cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 255, 255), 2)
+        sr = self.score_reader
+        cv2.rectangle(frame, (sr._LX1, sr._Y1), (sr._LX2, sr._Y2), (0, 255, 0), 2)
+        cv2.rectangle(frame, (sr._RX1, sr._Y1), (sr._RX2, sr._Y2), (0, 165, 255), 2)
 
         # ── GOAL! banner ──────────────────────────────────────────────────
         if self.goal_flash > 0:
@@ -1296,25 +2053,48 @@ class RealTimeFootballAnalyzer:
 
             frame_count += 1
 
-            # camera movement
-            self.cam_movement = self.cam_tracker.update(frame)
+            # ── Scene cut / celebration detection ─────────────────────────
+            is_cut         = self.scene_cut_detector.is_cut(frame)
+            is_celebration = self._detect_celebration(frame)
 
-            # live calibration refinement (every frame, very cheap)
-            if self.live_cal is not None:
+            # camera movement (skip on cuts to avoid bad optical flow)
+            if not is_cut:
+                self.cam_movement = self.cam_tracker.update(frame)
+
+            # live calibration refinement (skip on cuts)
+            if self.live_cal is not None and not is_cut:
                 self.pitch.M = self.live_cal.update(frame, self.cam_movement)
 
-            # score OCR
-            self.score_reader.tick(frame)
+            # score OCR — pause during celebrations (banner covers scoreline)
+            if not is_celebration:
+                self.score_reader.tick(frame)
+            clock_min = self.clock_reader.tick(frame)
+            self.game_state_detector.tick(self.score_reader.scoreboard_visible, clock_min)
+            gs = self.game_state_detector.current
+            _game_state_data['state'] = gs
+            # settle bets once when full_time is first reached
+            if gs == 'full_time' and not self.game_state_detector._settled:
+                self.game_state_detector._settled = True
+                _settle_bets(self.score_reader.current)
             gt = self.score_reader.pop_goal()
             if gt:
                 self.goal_flash = GOAL_DUR; self.goal_flash_team = gt
-                self.goal_push[gt] = 40.0   # inject strong push to bars
+                self.goal_push[gt] = 40.0
                 print(f"GOAL! Team {gt}  {self.score_reader.current}")
             scores = self.score_reader.current
 
-            # ── YOLO every N frames ───────────────────────────────────────
+            # ── Minimap player positions ───────────────────────────────────
+            minimap_positions, minimap_ball = {}, None
+            if self.teams_initialized:
+                try:
+                    minimap_positions, minimap_ball = self.minimap_reader.update(
+                        frame, self.team_assigner.team_colors)
+                except Exception:
+                    pass
+
+            # ── YOLO every N frames (freeze on hard cuts) ─────────────────
             ball_interpolated = False
-            if frame_count % self.frame_skip == 0:
+            if frame_count % self.frame_skip == 0 and not is_cut:
                 players, referees, ball_bbox = self._detect(frame)
 
                 if not self.teams_initialized and len(players) >= 4:
@@ -1368,6 +2148,35 @@ class RealTimeFootballAnalyzer:
                     self._ball_speed_ms = getattr(self, '_ball_speed_ms', 0.0)
                 self._prev_ball_wp = ball_wp
 
+                # ── Geometry-based goal detection ─────────────────────────
+                if self._goal_cooldown > 0:
+                    self._goal_cooldown -= 1
+                if (self.pitch and ball_wp is not None
+                        and self._goal_cooldown == 0):
+                    bx, by = float(ball_wp[0]), float(ball_wp[1])
+                    GOAL_Y_MIN, GOAL_Y_MAX = 28.0, 40.0   # 1m wider than real posts
+                    scoring_team = None
+                    # ball left of left goal line → team attacking right scored
+                    if bx < 2.0 and GOAL_Y_MIN < by < GOAL_Y_MAX:
+                        scoring_team = next(
+                            (t for t, d in self.attack_dir.items() if d == 'right'), None)
+                    # ball right of right goal line → team attacking left scored
+                    elif bx > 103.0 and GOAL_Y_MIN < by < GOAL_Y_MAX:
+                        scoring_team = next(
+                            (t for t, d in self.attack_dir.items() if d == 'left'), None)
+                    if scoring_team in (1, 2):
+                        self._geometry_goals[scoring_team] += 1
+                        self._goal_cooldown = 150   # 5 s at 30 fps
+                        self._goal_event = {
+                            'team': scoring_team,
+                            'ball_pos': [round(bx, 1), round(by, 1)],
+                            'frame': frame_count,
+                        }
+                        self.goal_flash = GOAL_DUR
+                        self.goal_flash_team = scoring_team
+                        self.goal_push[scoring_team] = 40.0
+                        print(f"GOAL! Team {scoring_team}  "
+                              f"(geometry) {self._geometry_goals}", flush=True)
                 # store for between-detection frames
                 self._world_pos = world_pos
                 self._ball_wp   = ball_wp
@@ -1393,25 +2202,73 @@ class RealTimeFootballAnalyzer:
             elif self.team_ball_control:
                 self.team_ball_control.append(self.team_ball_control[-1])
 
-            # pressure
+            # ── Build minimap-based world positions (covers all 22 players) ──
+            mm_pos  = {}   # {synthetic_id: (wx, wy)}
+            mm_tmap = {}   # {synthetic_id: team_id}
+            for tid, pts in minimap_positions.items():
+                for i, pt in enumerate(pts):
+                    fid = tid * 100 + i
+                    mm_pos[fid]  = pt
+                    mm_tmap[fid] = tid
+
+            # Prefer minimap ball position for analytics (camera can drift)
+            eff_ball = minimap_ball if minimap_ball else ball_wp
+
+            # Possession fallback: if camera lost holder, use nearest minimap player to ball
+            if holder_team == 0 and minimap_ball and mm_pos:
+                nearest = min(mm_pos, key=lambda fid: float(np.linalg.norm(
+                    np.array(mm_pos[fid]) - np.array(minimap_ball))))
+                holder_team = mm_tmap.get(nearest, 0)
+
+            # pressure — use all 22 minimap players when available
             pressure = 0.0
-            if self.pitch and world_pos:
-                pressure = self.pitch.pressure(holder, world_pos, self.player_team_map)
+            if self.pitch:
+                if mm_pos:
+                    # find minimap holder: nearest player of holder_team to ball
+                    mm_holder = -1
+                    if holder_team in (1, 2) and eff_ball:
+                        cands = {fid: mm_pos[fid] for fid in mm_pos
+                                 if mm_tmap[fid] == holder_team}
+                        if cands:
+                            mm_holder = min(cands, key=lambda fid: float(np.linalg.norm(
+                                np.array(cands[fid]) - np.array(eff_ball))))
+                    pressure = self.pitch.pressure(mm_holder, mm_pos, mm_tmap)
+                elif world_pos:
+                    pressure = self.pitch.pressure(holder, world_pos, self.player_team_map)
             self.pressure_smooth = 0.2*pressure + 0.8*self.pressure_smooth
 
             # ── Analytics ─────────────────────────────────────────────────
             balance = self._game_balance()
-            likely  = self._likely_to_score(holder_team, ball_wp,
-                                             world_pos, self.pressure_smooth)
+            # Use minimap data when available — more accurate than camera world_pos
+            _wp  = mm_pos  if mm_pos  else world_pos
+            _tm  = mm_tmap if mm_tmap else self.player_team_map
+            _bwp = eff_ball if eff_ball is not None else ball_wp
+            likely = self._likely_to_score(holder_team, _bwp, _wp,
+                                           self.pressure_smooth, _tm)
 
-            # per-team average speeds for intensity tracker
+            # Game intensity — use minimap movement when available (all 22 players)
             team_speeds = {1: 0.0, 2: 0.0}
-            for t in (1, 2):
-                spds = [self.speed_tracker.get(tid)[0]
-                        for tid, info in players.items()
-                        if self.player_team_map.get(tid) == t]
-                if spds:
-                    team_speeds[t] = float(np.mean(spds))
+            if minimap_positions and hasattr(self, '_prev_mm_pos'):
+                for t in (1, 2):
+                    curr = minimap_positions.get(t, [])
+                    prev = self._prev_mm_pos.get(t, [])
+                    if curr and prev:
+                        dists = []
+                        for cp in curr:
+                            d = min(float(np.linalg.norm(np.array(cp) - np.array(pp)))
+                                    for pp in prev)
+                            dists.append(d)
+                        # m/frame → m/s (×fps), capped at 12 m/s (top sprint)
+                        fps_est = max(1.0, float(np.mean(self.fps_history)) if self.fps_history else 1.0)
+                        team_speeds[t] = min(12.0, float(np.mean(dists)) * fps_est)
+            else:
+                for t in (1, 2):
+                    spds = [self.speed_tracker.get(tid)[0]
+                            for tid, info in players.items()
+                            if self.player_team_map.get(tid) == t]
+                    if spds:
+                        team_speeds[t] = float(np.mean(spds))
+            self._prev_mm_pos = dict(minimap_positions)
 
             holder_changed = (holder != -1 and holder != self._prev_holder
                               and self._prev_holder != -1)
@@ -1480,10 +2337,67 @@ class RealTimeFootballAnalyzer:
                         _ffmpeg_proc.stdin.write(frame.tobytes())
                     except BrokenPipeError:
                         print("ffmpeg pipe closed"); break
-                if frame_count % 100 == 0:
-                    fps_now = float(np.mean(self.fps_history)) if self.fps_history else 0
+                if frame_count % self._json_interval == 0:
+                    fps_now = float(np.mean(self.fps_history)) if self.fps_history else 0.0
                     s = self.score_reader.current
-                    print(f"[{frame_count}] FPS={fps_now:.1f}  Score: {s[1]}-{s[2]}")
+
+                    # per-player detections
+                    player_list = []
+                    for tid, info in players.items():
+                        spd, dst = self.speed_tracker.get(tid)
+                        wp = world_pos.get(tid)
+                        player_list.append({
+                            'id':        int(tid),
+                            'team':      int(self.player_team_map.get(tid, 0)),
+                            'speed_kmh': round(float(spd), 1),
+                            'distance_m': round(float(dst), 1),
+                            'world_pos': [round(float(wp[0]), 1), round(float(wp[1]), 1)] if wp is not None else None,
+                        })
+
+                    # ball
+                    ball_info = None
+                    if ball_wp is not None:
+                        ball_info = {
+                            'world_pos':  [round(float(ball_wp[0]), 1), round(float(ball_wp[1]), 1)],
+                            'speed_ms':   round(getattr(self, '_ball_speed_ms', 0.0), 1),
+                            'interpolated': ball_interpolated,
+                        }
+
+                    _lts_pct = {'team1': round(self.bar_likely, 1),
+                                'team2': round(100 - self.bar_likely, 1)}
+                    log = {
+                        'frame':                frame_count,
+                        'timestamp':            round(time.time(), 3),
+                        'fps':                  round(fps_now, 1),
+                        'game_state':           self.game_state_detector.current,
+                        'score':                {'team1': s[1], 'team2': s[2]},
+                        'possession_pct':       {'team1': round(self.bar_poss, 1),      'team2': round(100 - self.bar_poss, 1)},
+                        'momentum_pct':         {'team1': round(self.bar_momentum, 1),  'team2': round(100 - self.bar_momentum, 1)},
+                        'likely_to_score_pct':  _lts_pct,
+                        'game_intensity_pct':   {'team1': round(self.bar_intensity, 1), 'team2': round(100 - self.bar_intensity, 1)},
+                        'odds':                 _calc_odds(_lts_pct),
+                        'pressure':             round(self.pressure_smooth, 1),
+                        'ball_possession_team': int(holder_team),
+                        'attack_direction':     {str(k): v for k, v in self.attack_dir.items()},
+                        'players':              player_list,
+                        'ball':                 ball_info,
+                        'player_count':         {'team1': sum(1 for t in self.player_team_map.values() if t == 1),
+                                                 'team2': sum(1 for t in self.player_team_map.values() if t == 2)},
+                        'geometry_score':       {'team1': self._geometry_goals[1],
+                                                 'team2': self._geometry_goals[2]},
+                        'goal_event':           self._goal_event,
+                        'scene':                {'cut': is_cut, 'celebration': is_celebration},
+                        'minimap':              {
+                            'team1': minimap_positions.get(1, []),
+                            'team2': minimap_positions.get(2, []),
+                            'ball':  list(minimap_ball) if minimap_ball else None,
+                        },
+                    }
+                    self._goal_event = None  # consumed
+                    print(json.dumps(log), flush=True)
+                    with _analytics_lock:
+                        _latest_analytics.clear()
+                        _latest_analytics.update(log)
             else:
                 cv2.imshow('Football Analysis  [q=quit  t=flip  r=recal]', frame)
                 key = cv2.waitKey(self.delay_ms) & 0xFF
@@ -1518,8 +2432,9 @@ if __name__ == '__main__':
     ap.add_argument('--model',   default='models/best.pt',help='YOLO model path (.pt or .engine)')
     ap.add_argument('--half',    action='store_true',     help='FP16 inference (GPU only)')
     ap.add_argument('--no-ocr',  action='store_true',     help='Disable score OCR (saves ~500 MB RAM)')
-    ap.add_argument('--headless',action='store_true',     help='No display window — for headless servers')
-    ap.add_argument('--rtmp-out',default=None,            help='Push annotated stream to this RTMP URL')
+    ap.add_argument('--headless',     action='store_true', help='No display window — for headless servers')
+    ap.add_argument('--rtmp-out',     default=None,        help='Push annotated stream to this RTMP URL')
+    ap.add_argument('--json-interval',type=int, default=30,help='Emit analytics JSON every N frames (default 30)')
     args = ap.parse_args()
 
     RealTimeFootballAnalyzer(
@@ -1530,6 +2445,7 @@ if __name__ == '__main__':
         delay_ms   = args.delay,
         half       = args.half,
         ocr        = not args.no_ocr,
-        headless   = args.headless,
-        rtmp_out   = args.rtmp_out,
+        headless       = args.headless,
+        rtmp_out       = args.rtmp_out,
+        json_interval  = args.json_interval,
     ).run()
